@@ -53,3 +53,4 @@ test/*
 !test/official-credentials.test.ts
 
 !test/official-meta-apps.test.ts
+!test/baileys-status-ack.test.cjs
