@@ -249,6 +249,9 @@ export class BaileysStartupService extends ChannelStartupService {
   private readonly msgRetryCounterCache: CacheStore = new NodeCache();
   private readonly userDevicesCache: CacheStore = new NodeCache({ stdTTL: 300000, useClones: false });
   private endSession = false;
+  private reconnectGeneration = 0;
+  private socketVersion?: UserFacingSocketConfig['version'];
+  private streamFailures = 0;
   private logBaileys = this.configService.get<Log>('LOG').BAILEYS;
   private eventProcessingQueue: Promise<void> = Promise.resolve();
 
@@ -264,7 +267,13 @@ export class BaileysStartupService extends ChannelStartupService {
     return this.stateConnection;
   }
 
+  public cancelReconnect() {
+    this.reconnectGeneration++;
+    this.streamFailures = 0;
+  }
+
   public async logoutInstance() {
+    this.cancelReconnect();
     this.messageProcessor.onDestroy();
     await this.client?.logout('Log out instance: ' + this.instanceName);
 
@@ -331,7 +340,39 @@ export class BaileysStartupService extends ChannelStartupService {
     };
   }
 
-  private async connectionUpdate({ qr, connection, lastDisconnect }: Partial<ConnectionState>) {
+  private async reconnectStream() {
+    const generation = ++this.reconnectGeneration;
+    const started = Date.now();
+    const context = `instanceId=${this.instanceId} status=503 generation=${generation}`;
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      const failures = this.streamFailures;
+      const waitMs = failures ? 1000 * 2 ** Math.min(failures - 1, 5) : 0;
+      this.logger.warn(`[Baileys] reconnect scheduled: ${context} attempt=${attempt} waitMs=${waitMs}`);
+      if (waitMs) await delay(waitMs);
+      if (generation !== this.reconnectGeneration || this.endSession) return;
+      this.streamFailures++;
+      try {
+        await Promise.all([this.loadChatwoot(), this.loadSettings(), this.loadWebhook(), this.loadProxy()]);
+        if (generation !== this.reconnectGeneration) return;
+        await this.createClient(this.phoneNumber, generation, failures === 0 ? this.socketVersion : undefined);
+        return;
+      } catch (error) {
+        if (generation !== this.reconnectGeneration) return;
+        const reason = error instanceof Error ? error.name : 'UnknownError';
+        this.logger.error(
+          `[Baileys] reconnect failed: ${context} attempt=${attempt} reason=${reason} elapsedMs=${Date.now() - started}`,
+        );
+      }
+    }
+    this.logger.error(`[Baileys] reconnect exhausted: ${context} elapsedMs=${Date.now() - started}`);
+    await this.sendDataWebhook(Events.CONNECTION_UPDATE, { instance: this.instance.name, ...this.stateConnection });
+  }
+
+  private async connectionUpdate({ qr, connection, lastDisconnect }: Partial<ConnectionState>, generation: number) {
+    const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
+    const terminal =
+      connection === 'close' && [DisconnectReason.loggedOut, DisconnectReason.forbidden, 402, 406].includes(statusCode);
+    if (generation !== this.reconnectGeneration && !terminal) return;
     if (qr) {
       if (this.instance.qrcode.count === this.configService.get<QrCode>('QRCODE').LIMIT) {
         this.sendDataWebhook(Events.QRCODE_UPDATED, {
@@ -419,17 +460,17 @@ export class BaileysStartupService extends ChannelStartupService {
     if (connection) {
       this.stateConnection = {
         state: connection,
-        statusReason: (lastDisconnect?.error as Boom)?.output?.statusCode ?? 200,
+        statusReason: statusCode ?? 200,
       };
     }
 
     if (connection === 'close') {
-      const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
-      const codesToNotReconnect = [DisconnectReason.loggedOut, DisconnectReason.forbidden, 402, 406];
-      const shouldReconnect = !codesToNotReconnect.includes(statusCode);
-      if (shouldReconnect) {
+      if (statusCode === 503) {
+        await this.reconnectStream();
+      } else if (!terminal) {
         await this.connectToWhatsapp(this.phoneNumber);
       } else {
+        this.cancelReconnect();
         this.sendDataWebhook(Events.STATUS_INSTANCE, {
           instance: this.instance.name,
           status: 'closed',
@@ -465,13 +506,18 @@ export class BaileysStartupService extends ChannelStartupService {
     }
 
     if (connection === 'open') {
-      this.instance.wuid = this.client.user.id.replace(/:\d+/, '');
-      try {
-        const profilePic = await this.profilePicture(this.instance.wuid);
-        this.instance.profilePictureUrl = profilePic.profilePictureUrl;
-      } catch {
-        this.instance.profilePictureUrl = null;
+      if (this.streamFailures) {
+        this.logger.warn(
+          `[Baileys] stream recovered: instanceId=${this.instanceId} status=503 attempts=${this.streamFailures}`,
+        );
+        this.streamFailures = 0;
       }
+      this.instance.wuid = this.client.user.id.replace(/:\d+/, '');
+      const profilePic = await this.profilePicture(this.instance.wuid);
+      if (generation !== this.reconnectGeneration) return;
+      const profileName = await this.getProfileName();
+      if (generation !== this.reconnectGeneration) return;
+      this.instance.profilePictureUrl = profilePic.profilePictureUrl;
       const formattedWuid = this.instance.wuid.split('@')[0].padEnd(30, ' ');
       const formattedName = this.instance.name;
       this.logger.info(
@@ -491,11 +537,12 @@ export class BaileysStartupService extends ChannelStartupService {
         where: { id: this.instanceId },
         data: {
           ownerJid: this.instance.wuid,
-          profileName: (await this.getProfileName()) as string,
+          profileName: profileName as string,
           profilePicUrl: this.instance.profilePictureUrl,
           connectionStatus: 'open',
         },
       });
+      if (generation !== this.reconnectGeneration) return;
 
       if (this.configService.get<Chatwoot>('CHATWOOT').ENABLED && this.localChatwoot?.enabled) {
         this.chatwootService.eventWhatsapp(
@@ -509,7 +556,7 @@ export class BaileysStartupService extends ChannelStartupService {
       this.sendDataWebhook(Events.CONNECTION_UPDATE, {
         instance: this.instance.name,
         wuid: this.instance.wuid,
-        profileName: await this.getProfileName(),
+        profileName,
         profilePictureUrl: this.instance.profilePictureUrl,
         ...this.stateConnection,
       });
@@ -573,8 +620,12 @@ export class BaileysStartupService extends ChannelStartupService {
     }
   }
 
-  private async createClient(number?: string): Promise<WASocket> {
-    this.instance.authState = await this.defineAuthState();
+  private async createClient(
+    number?: string,
+    generation = this.reconnectGeneration,
+    previousVersion?: UserFacingSocketConfig['version'],
+  ): Promise<WASocket> {
+    const authState = await this.defineAuthState();
 
     const session = this.configService.get<ConfigSessionPhone>('CONFIG_SESSION_PHONE');
 
@@ -591,8 +642,7 @@ export class BaileysStartupService extends ChannelStartupService {
       this.logger.info(`Browser: ${browser}`);
     }
 
-    const baileysVersion = await fetchLatestWaWebVersion({});
-    const version = baileysVersion.version;
+    const version = previousVersion ?? (await fetchLatestWaWebVersion({ timeout: 10_000 })).version;
     const log = `Baileys version: ${version.join('.')}`;
 
     this.logger.info(log);
@@ -641,8 +691,8 @@ export class BaileysStartupService extends ChannelStartupService {
       logger: P({ level: this.logBaileys }),
       printQRInTerminal: false,
       auth: {
-        creds: this.instance.authState.state.creds,
-        keys: makeCacheableSignalKeyStore(this.instance.authState.state.keys, P({ level: 'error' }) as any),
+        creds: authState.state.creds,
+        keys: makeCacheableSignalKeyStore(authState.state.keys, P({ level: 'error' }) as any),
       },
       msgRetryCounterCache: this.msgRetryCounterCache,
       generateHighQualityLinkPreview: true,
@@ -693,15 +743,18 @@ export class BaileysStartupService extends ChannelStartupService {
       },
     };
 
-    this.endSession = false;
-
+    if (generation !== this.reconnectGeneration) throw new Error('Connection attempt superseded');
     this.client = makeWASocket(socketConfig);
+    this.reconnectGeneration++;
+    this.endSession = false;
+    this.instance.authState = authState;
+    this.socketVersion = version;
+
+    this.eventHandler();
 
     if (this.localSettings.wavoipToken && this.localSettings.wavoipToken.length > 0) {
       useVoiceCallsBaileys(this.localSettings.wavoipToken, this.client, this.connectionStatus.state as any, true);
     }
-
-    this.eventHandler();
 
     this.client.ws.on('CB:call', (packet) => {
       console.log('CB:call', packet);
@@ -1873,10 +1926,29 @@ export class BaileysStartupService extends ChannelStartupService {
   };
 
   private eventHandler() {
-    this.client.ev.process(async (events) => {
+    const socket = this.client;
+    const generation = this.reconnectGeneration;
+    socket.ev.process(async (events) => {
       this.eventProcessingQueue = this.eventProcessingQueue.then(async () => {
         try {
           if (!this.endSession) {
+            if (events['creds.update'] && socket === this.client && generation === this.reconnectGeneration) {
+              try {
+                await this.instance.authState.saveCreds();
+              } catch (error) {
+                const reason = error instanceof Error ? error.name : 'UnknownError';
+                this.logger.error(`[Baileys] save credentials failed: instanceId=${this.instanceId} reason=${reason}`);
+              }
+            }
+
+            const update = events['connection.update'];
+            if (update && socket === this.client) {
+              this.connectionUpdate(update, generation).catch((error) => {
+                const reason = error instanceof Error ? error.name : 'UnknownError';
+                this.logger.error(`[Baileys] connection update failed: instanceId=${this.instanceId} reason=${reason}`);
+              });
+            }
+
             const database = this.configService.get<Database>('DATABASE');
             const settings = await this.findSettings();
 
@@ -1897,14 +1969,6 @@ export class BaileysStartupService extends ChannelStartupService {
               }
 
               this.sendDataWebhook(Events.CALL, call);
-            }
-
-            if (events['connection.update']) {
-              this.connectionUpdate(events['connection.update']);
-            }
-
-            if (events['creds.update']) {
-              this.instance.authState.saveCreds();
             }
 
             if (events['messaging-history.set']) {

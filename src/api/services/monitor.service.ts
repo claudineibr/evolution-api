@@ -394,6 +394,7 @@ export class WAMonitoringService {
 
   private removeInstance() {
     this.eventEmitter.on('remove.instance', async (instanceName: string) => {
+      this.waInstances[instanceName]?.cancelReconnect?.();
       try {
         await this.waInstances[instanceName]?.sendDataWebhook(Events.REMOVE_INSTANCE, null);
 
@@ -412,6 +413,7 @@ export class WAMonitoringService {
       }
     });
     this.eventEmitter.on('logout.instance', async (instanceName: string) => {
+      this.waInstances[instanceName]?.cancelReconnect?.();
       try {
         await this.waInstances[instanceName]?.sendDataWebhook(Events.LOGOUT_INSTANCE, null);
 
@@ -430,6 +432,7 @@ export class WAMonitoringService {
 
   private noConnection() {
     this.eventEmitter.on('no.connection', async (instanceName) => {
+      this.waInstances[instanceName]?.cancelReconnect?.();
       try {
         await this.waInstances[instanceName]?.client?.logout('Log out instance: ' + instanceName);
 
